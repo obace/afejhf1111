@@ -879,17 +879,71 @@ async function probeAll() {
 // Deploy / destroy orchestration
 // --------------------------------------------------------------------------
 let samBuilt = false; // build once per daemon lifetime (code is account-agnostic)
+const WORKER_FN_NAME = 'aws-panel-api';
+const WORKER_ROLE_NAME = 'aws-panel-worker-role';
+const WORKER_ZIP_PATH = '/tmp/aws-panel-worker.zip';
 
 async function ensureBuild(res) {
-  if (samBuilt) return true;
-  sse(res, 'phase', { phase: 'build', message: '构建部署包 (sam build)…' });
+  if (samBuilt && fs.existsSync(WORKER_ZIP_PATH)) return true;
+  sse(res, 'phase', { phase: 'build', message: '构建部署包 (sam build + zip)…' });
   const r = await runStreaming(res, '_build', 'sam', ['build', '--cached'], { cwd: BACKEND_DIR });
   if (r.code !== 0) {
     sse(res, 'phase', { phase: 'build', message: 'sam build 失败', ok: false });
     return false;
   }
+  const buildDir = path.join(BACKEND_DIR, '.aws-sam', 'build', 'PanelFunction');
+  const zipBase = WORKER_ZIP_PATH.replace(/\.zip$/, '');
+  const z = await runCapture('python3', ['-c', `import shutil; shutil.make_archive(${JSON.stringify(zipBase)}, "zip", ${JSON.stringify(buildDir)})`]);
+  if (z.code !== 0 || !fs.existsSync(WORKER_ZIP_PATH)) {
+    sse(res, 'phase', { phase: 'build', message: `打包 zip 失败: ${z.stderr}`, ok: false });
+    return false;
+  }
   samBuilt = true;
   return true;
+}
+
+async function ensureWorkerRole(res, label, env) {
+  const existing = await runCapture(
+    'aws',
+    ['iam', 'get-role', '--role-name', WORKER_ROLE_NAME, '--query', 'Role.Arn', '--output', 'text'],
+    { env },
+  );
+  if (existing.code === 0 && existing.stdout.startsWith('arn:')) {
+    return existing.stdout;
+  }
+  sse(res, 'log', { target: label, line: `创建 IAM 执行角色 ${WORKER_ROLE_NAME}…` });
+  const trust = JSON.stringify({
+    Version: '2012-10-17',
+    Statement: [{ Effect: 'Allow', Principal: { Service: 'lambda.amazonaws.com' }, Action: 'sts:AssumeRole' }],
+  });
+  const created = await runCapture(
+    'aws',
+    ['iam', 'create-role', '--role-name', WORKER_ROLE_NAME, '--assume-role-policy-document', trust, '--query', 'Role.Arn', '--output', 'text'],
+    { env },
+  );
+  if (created.code !== 0 || !created.stdout.startsWith('arn:')) {
+    throw new Error(`创建 IAM 角色失败: ${created.stderr || created.stdout}`);
+  }
+  await runCapture(
+    'aws',
+    ['iam', 'attach-role-policy', '--role-name', WORKER_ROLE_NAME, '--policy-arn', 'arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole'],
+    { env },
+  );
+  // IAM role propagation takes a few seconds before Lambda can assume it.
+  await sleep(9000);
+  return created.stdout;
+}
+
+async function getFunctionUrl(env, region) {
+  const r = await runCapture(
+    'aws',
+    ['lambda', 'get-function-url-config', '--function-name', WORKER_FN_NAME, '--region', region, '--query', 'FunctionUrl', '--output', 'text'],
+    { env },
+  );
+  if (r.code === 0 && r.stdout.startsWith('https://')) {
+    return r.stdout.replace(/\/+$/, '');
+  }
+  return null;
 }
 
 async function deployTarget(res, target, corsOrigin) {
@@ -907,65 +961,116 @@ async function deployTarget(res, target, corsOrigin) {
   }
   sse(res, 'log', { target: label, line: `account: ${accountId}` });
 
-  // Pre-flight self-heal: a prior failed attempt can leave the stack in an
-  // un-updatable state, and Lambda-created log groups can orphan across stack
-  // deletes — both break a fresh deploy. Clean them up first.
-  const FAILED_STATES = new Set([
-    'ROLLBACK_COMPLETE',
-    'ROLLBACK_FAILED',
-    'CREATE_FAILED',
-    'DELETE_FAILED',
-    'UPDATE_ROLLBACK_FAILED',
-    'REVIEW_IN_PROGRESS',
-  ]);
-  let status = await getStackStatus(env, region);
-  if (status && FAILED_STATES.has(status)) {
-    sse(res, 'log', { target: label, line: `栈处于 ${status},先删除再重建…` });
-    await runStreaming(
-      res,
-      label,
-      'sam',
-      ['delete', '--stack-name', WORKER_STACK_NAME, '--region', region, '--no-prompts'],
-      { cwd: BACKEND_DIR, env },
-    );
-    status = null;
-  }
-  if (!status) {
-    // Fresh CREATE coming — drop any orphaned log group so the template's
-    // explicit LogGroup resource doesn't fail with AlreadyExists.
-    const lg = await runCapture(
-      'aws',
-      ['logs', 'delete-log-group', '--log-group-name', WORKER_LOG_GROUP, '--region', region],
-      { env },
-    );
-    if (lg.code === 0) {
-      sse(res, 'log', { target: label, line: `清理残留日志组 ${WORKER_LOG_GROUP}` });
-    }
+  let roleArn;
+  try {
+    roleArn = await ensureWorkerRole(res, label, env);
+  } catch (e) {
+    sse(res, 'target-error', { target: label, region, accountId, error: e.message });
+    return { ok: false, label };
   }
 
   const apiKey = crypto.randomBytes(32).toString('hex');
+  const fnCheck = await runCapture(
+    'aws',
+    ['lambda', 'get-function', '--function-name', WORKER_FN_NAME, '--region', region, '--query', 'Configuration.FunctionArn', '--output', 'text'],
+    { env },
+  );
 
-  const args = [
-    'deploy',
-    '--stack-name', WORKER_STACK_NAME,
-    '--region', region,
-    '--resolve-s3',
-    '--no-confirm-changeset',
-    '--no-fail-on-empty-changeset',
-    '--capabilities', 'CAPABILITY_IAM',
-    '--parameter-overrides', `ApiKey=${apiKey}`, `CorsAllowedOrigin=${corsOrigin}`,
-  ];
-  const r = await runStreaming(res, label, 'sam', args, { cwd: BACKEND_DIR, env });
-  if (r.code !== 0) {
-    sse(res, 'target-error', { target: label, region, accountId, error: `sam deploy 退出码 ${r.code}` });
-    return { ok: false, label };
+  if (fnCheck.code === 0 && fnCheck.stdout.startsWith('arn:')) {
+    sse(res, 'log', { target: label, line: `更新 Lambda 代码 (${WORKER_FN_NAME})…` });
+    const updCode = await runCapture(
+      'aws',
+      ['lambda', 'update-function-code', '--function-name', WORKER_FN_NAME, '--zip-file', `fileb://${WORKER_ZIP_PATH}`, '--region', region],
+      { env },
+    );
+    if (updCode.code !== 0) {
+      sse(res, 'target-error', { target: label, region, accountId, error: `update-function-code 失败: ${updCode.stderr}` });
+      return { ok: false, label };
+    }
+    await runCapture('aws', ['lambda', 'wait', 'function-updated-v2', '--function-name', WORKER_FN_NAME, '--region', region], { env });
+    const updCfg = await runCapture(
+      'aws',
+      ['lambda', 'update-function-configuration', '--function-name', WORKER_FN_NAME, '--timeout', '30', '--memory-size', '512', '--environment', `Variables={PANEL_API_KEY=${apiKey},PYTHONUNBUFFERED=1}`, '--region', region],
+      { env },
+    );
+    if (updCfg.code !== 0) {
+      sse(res, 'target-error', { target: label, region, accountId, error: `update-function-configuration 失败: ${updCfg.stderr}` });
+      return { ok: false, label };
+    }
+    await runCapture('aws', ['lambda', 'wait', 'function-updated-v2', '--function-name', WORKER_FN_NAME, '--region', region], { env });
+  } else {
+    sse(res, 'log', { target: label, line: `直接创建 Lambda (${WORKER_FN_NAME}, 无 S3/API Gateway)…` });
+    let createFn = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      createFn = await runCapture(
+        'aws',
+        [
+          'lambda', 'create-function',
+          '--function-name', WORKER_FN_NAME,
+          '--runtime', 'python3.12',
+          '--architectures', 'arm64',
+          '--role', roleArn,
+          '--handler', 'src.handlers.api.handler',
+          '--timeout', '30',
+          '--memory-size', '512',
+          '--environment', `Variables={PANEL_API_KEY=${apiKey},PYTHONUNBUFFERED=1}`,
+          '--zip-file', `fileb://${WORKER_ZIP_PATH}`,
+          '--region', region,
+        ],
+        { env },
+      );
+      if (createFn.code === 0) break;
+      if ((createFn.stderr || '').includes('cannot be assumed by Lambda')) {
+        await sleep(5000);
+        continue;
+      }
+      break;
+    }
+    if (!createFn || createFn.code !== 0) {
+      sse(res, 'target-error', { target: label, region, accountId, error: `create-function 失败: ${createFn && createFn.stderr}` });
+      return { ok: false, label };
+    }
+    await runCapture('aws', ['lambda', 'wait', 'function-active-v2', '--function-name', WORKER_FN_NAME, '--region', region], { env });
   }
 
-  const url = await getStackUrl(env, region);
+  let url = await getFunctionUrl(env, region);
+  const corsJson = JSON.stringify({
+    AllowOrigins: [corsOrigin],
+    AllowMethods: ['GET', 'POST'],
+    AllowHeaders: ['Content-Type', 'X-Api-Key'],
+    MaxAge: 600,
+  });
   if (!url) {
-    sse(res, 'target-error', { target: label, region, accountId, error: '部署完成但读不到 ApiUrl 输出' });
-    return { ok: false, label };
+    sse(res, 'log', { target: label, line: '创建免费 Lambda Function URL…' });
+    const fUrl = await runCapture(
+      'aws',
+      ['lambda', 'create-function-url-config', '--function-name', WORKER_FN_NAME, '--auth-type', 'NONE', '--cors', corsJson, '--region', region, '--query', 'FunctionUrl', '--output', 'text'],
+      { env },
+    );
+    if (fUrl.code !== 0 || !fUrl.stdout.startsWith('https://')) {
+      sse(res, 'target-error', { target: label, region, accountId, error: `create-function-url-config 失败: ${fUrl.stderr}` });
+      return { ok: false, label };
+    }
+    url = fUrl.stdout.replace(/\/+$/, '');
+  } else {
+    await runCapture(
+      'aws',
+      ['lambda', 'update-function-url-config', '--function-name', WORKER_FN_NAME, '--auth-type', 'NONE', '--cors', corsJson, '--region', region],
+      { env },
+    );
   }
+
+  // Ensure both public Function URL permissions exist (idempotent: ignore ResourceConflictException).
+  await runCapture(
+    'aws',
+    ['lambda', 'add-permission', '--function-name', WORKER_FN_NAME, '--statement-id', 'FunctionURLAllowPublicAccess', '--action', 'lambda:InvokeFunctionUrl', '--principal', '*', '--function-url-auth-type', 'NONE', '--region', region],
+    { env },
+  );
+  await runCapture(
+    'aws',
+    ['lambda', 'add-permission', '--function-name', WORKER_FN_NAME, '--statement-id', 'FunctionURLAllowInvoke', '--action', 'lambda:InvokeFunction', '--principal', '*', '--invoked-via-function-url', '--region', region],
+    { env },
+  );
 
   const id = deploymentId(accountId, region);
   const entry = {
@@ -974,7 +1079,7 @@ async function deployTarget(res, target, corsOrigin) {
     accountId,
     accountRef: target.accountRef || null,
     region,
-    stackName: WORKER_STACK_NAME,
+    stackName: 'direct-function-url',
     url,
     apiKey,
     deployedAt: new Date().toISOString(),
@@ -992,16 +1097,27 @@ async function destroyTarget(res, target) {
   const env = targetEnv(region, accessKey, secretKey);
   const accountId = hintAccountId || (await getAccountId(env));
 
-  const args = [
-    'delete',
-    '--stack-name', WORKER_STACK_NAME,
-    '--region', region,
-    '--no-prompts',
-  ];
-  const r = await runStreaming(res, label, 'sam', args, { cwd: BACKEND_DIR, env });
-  if (r.code !== 0) {
-    sse(res, 'target-error', { target: label, region, error: `sam delete 退出码 ${r.code}` });
-    return { ok: false, label };
+  const stackStatus = await getStackStatus(env, region);
+  if (stackStatus) {
+    const args = [
+      'delete',
+      '--stack-name', WORKER_STACK_NAME,
+      '--region', region,
+      '--no-prompts',
+    ];
+    const r = await runStreaming(res, label, 'sam', args, { cwd: BACKEND_DIR, env });
+    if (r.code !== 0) {
+      sse(res, 'target-error', { target: label, region, error: `sam delete 退出码 ${r.code}` });
+      return { ok: false, label };
+    }
+  } else {
+    sse(res, 'log', { target: label, line: `删除 Lambda Function URL 与函数 (${WORKER_FN_NAME})…` });
+    await runCapture('aws', ['lambda', 'delete-function-url-config', '--function-name', WORKER_FN_NAME, '--region', region], { env });
+    const delFn = await runCapture('aws', ['lambda', 'delete-function', '--function-name', WORKER_FN_NAME, '--region', region], { env });
+    if (delFn.code !== 0 && !(delFn.stderr || '').includes('ResourceNotFoundException')) {
+      sse(res, 'target-error', { target: label, region, error: `delete-function 失败: ${delFn.stderr}` });
+      return { ok: false, label };
+    }
   }
 
   const id = deploymentId(accountId, region);
@@ -1575,10 +1691,14 @@ const server = http.createServer(async (req, res) => {
         sse(res, 'scan-account-start', { alias: acct.alias || null, accountId, regions: regions.length });
         await mapLimit(regions, 8, async (region) => {
           const env = targetEnv(region, acct.accessKey, acct.secretKey);
-          const status = await getStackStatus(env, region);
+          let url = await getFunctionUrl(env, region);
+          let status = url ? 'ACTIVE' : null;
+          if (!status) {
+            status = await getStackStatus(env, region);
+            if (status) url = await getStackUrl(env, region);
+          }
           sse(res, 'scan-progress', { accountId, region, found: !!status });
           if (status) {
-            const url = await getStackUrl(env, region);
             const entry = {
               accountRef: acct.accountRef || null,
               alias: acct.alias || null,
