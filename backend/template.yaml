@@ -39,7 +39,6 @@ Globals:
       Variables:
         PANEL_API_KEY: !Ref ApiKey
         PYTHONUNBUFFERED: "1"
-    Tracing: Active                   # X-Ray for cold-start + region fan-out visibility
 
 # -----------------------------------------------------------------------------
 # Resources

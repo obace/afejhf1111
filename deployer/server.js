@@ -53,8 +53,8 @@ const DEFAULT_CORS_ORIGIN = process.env.DEPLOYER_CORS_ORIGIN || 'https://aws.se.
 const REGISTRY_DIR = path.join(os.homedir(), '.aws-panel');
 const REGISTRY_FILE = path.join(REGISTRY_DIR, 'deployments.json');
 
-// Health probing
-const PROBE_INTERVAL_MS = Number(process.env.DEPLOYER_PROBE_INTERVAL_MS || 150000); // 2.5 min
+// Health probing (15 min default to minimize API Gateway requests)
+const PROBE_INTERVAL_MS = Number(process.env.DEPLOYER_PROBE_INTERVAL_MS || 900000); // 15 min
 const PROBE_TIMEOUT_MS = Number(process.env.DEPLOYER_PROBE_TIMEOUT_MS || 5000);
 const DOWN_THRESHOLD = 2; // consecutive failures before a node is marked 'down'
 // id -> { status, lastOkAt, lastCheckAt, latencyMs, consecutiveFails }
