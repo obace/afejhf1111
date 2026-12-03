@@ -371,6 +371,29 @@ export interface IamDeleteKeyData {
   deleted_access_key: string;
 }
 
+export interface RootMfaDeviceInfo {
+  serial_number: string;
+  enable_date: string | null;
+  is_virtual: boolean;
+}
+
+export interface RootMfaStatusData {
+  account_id: string;
+  arn: string;
+  has_mfa: boolean;
+  devices: RootMfaDeviceInfo[];
+}
+
+export interface RootMfaSetupData {
+  account_id: string;
+  serial_number: string;
+  secret_seed: string;
+  otpauth_uri: string;
+  had_existing_mfa: boolean;
+  replaced_serials: string[];
+  skipped_non_virtual: string[];
+}
+
 /**
  * One quota pair on a Claude Opus model.
  *   - `applied` = the value AWS has granted this account (may be 0 for new accounts).
@@ -1447,6 +1470,28 @@ export const api = {
       create_date: string | null;
     }>('/iam/keys/rotate-full', {
       body: withCreds(creds),
+      signal,
+    }),
+
+  /** Check current MFA devices bound to the Root account (Root AK/SK only). */
+  iamRootMfaStatus: (creds: AccountCredentials, signal?: AbortSignal) =>
+    call<RootMfaStatusData>('/iam/root-mfa/status', {
+      body: withCreds(creds),
+      signal,
+    }),
+
+  /** Create or reset virtual MFA on the Root account (Root AK/SK only). */
+  iamRootMfaSetup: (
+    creds: AccountCredentials,
+    reset = true,
+    mfaCode?: string,
+    signal?: AbortSignal,
+  ) =>
+    call<RootMfaSetupData>('/iam/root-mfa/setup', {
+      body: withCreds(creds, {
+        reset,
+        ...(mfaCode?.trim() ? { mfa_code: mfaCode.trim() } : {}),
+      }),
       signal,
     }),
 };

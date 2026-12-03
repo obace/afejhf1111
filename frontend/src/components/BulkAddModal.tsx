@@ -161,6 +161,8 @@ export function BulkAddModal({ open, onClose }: Props) {
                 akPrefix: v.ak_prefix,
                 countryCode: v.country_code,
                 accountCreatedAt: v.created_at,
+                isOrgMember: v.is_org_member,
+                isBuilderId: v.is_builder_id,
               };
               accountId = v.account_id;
               iamAlias = v.alias ?? undefined;

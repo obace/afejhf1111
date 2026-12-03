@@ -27,6 +27,7 @@ import {
   Bot,
   Network,
   KeyRound,
+  ShieldCheck,
   Bell,
 } from 'lucide-react';
 import clsx from 'clsx';
@@ -46,6 +47,7 @@ import { BedrockModal } from './BedrockModal';
 import { IamSigninModal } from './IamSigninModal';
 import { RotateKeyModal } from './RotateKeyModal';
 import { PeeringModal } from './PeeringModal';
+import { RootMfaModal } from './RootMfaModal';
 import { AccountBadges } from './AccountBadges';
 
 interface Props {
@@ -242,6 +244,7 @@ export function AccountCard({
             localAccountId={account.id}
             accountAlias={account.alias}
             defaultRegion={account.defaultRegion}
+            isRootAccount={!!account.verified?.isRoot}
           />
         </div>
       </footer>
@@ -257,10 +260,12 @@ function CardMenu({
   localAccountId,
   accountAlias,
   defaultRegion,
+  isRootAccount,
 }: {
   localAccountId: string;
   accountAlias: string;
   defaultRegion: string;
+  isRootAccount: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [billingOpen, setBillingOpen] = useState(false);
@@ -270,6 +275,7 @@ function CardMenu({
   const [iamSigninOpen, setIamSigninOpen] = useState(false);
   const [rotateKeyOpen, setRotateKeyOpen] = useState(false);
   const [peeringOpen, setPeeringOpen] = useState(false);
+  const [rootMfaOpen, setRootMfaOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -376,6 +382,16 @@ function CardMenu({
           >
             <KeyRound size={13} /> 重置密钥
           </button>
+          <button
+            type="button"
+            className={itemCls}
+            onClick={() => {
+              setRootMfaOpen(true);
+              setOpen(false);
+            }}
+          >
+            <ShieldCheck size={13} /> MFA
+          </button>
         </div>
       )}
 
@@ -421,6 +437,13 @@ function CardMenu({
         accountId={localAccountId}
         accountAlias={accountAlias}
         defaultRegion={defaultRegion}
+      />
+      <RootMfaModal
+        open={rootMfaOpen}
+        onClose={() => setRootMfaOpen(false)}
+        accountId={localAccountId}
+        accountAlias={accountAlias}
+        isRootAccount={isRootAccount}
       />
     </div>
   );

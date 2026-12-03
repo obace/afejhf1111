@@ -107,29 +107,50 @@ def _is_org_member(creds: Creds, account_id: str) -> bool | None:
         return None
 
 
-def _is_builder_id(creds: Creds, arn: str) -> bool:
-    """Best-effort detection of new AWS Builder ID / Identity Center accounts.
+_BUILDER_ID_ROLE_NAMES = (
+    "AWSManagedIdCManagementRole",
+    "AWSServiceRoleForAccountAccessManager",
+)
 
-    Signals checked:
-      1. STS / Identity Center session (`AWSReservedSSO_` in ARN or session_token)
-      2. Provisioned `/aws-reserved/sso.amazonaws.com/` IAM roles
-      3. `AWSServiceRoleForSSO` service-linked role
+
+def _is_builder_id(creds: Creds, arn: str) -> bool:
+    """Best-effort detection of new AWS Builder ID accounts.
+
+    New Builder ID accounts have no traditional root user (neither `:root` ARN
+    nor root password / root access keys) and carry AWS Account Access Manager
+    / Identity Center management roles rather than generic `AWSServiceRoleForSSO`.
     """
-    if creds.session_token or "AWSReservedSSO_" in arn:
-        return True
+    if arn.endswith(":root"):
+        return False
+
     try:
         iam = get_client(creds, "iam", "us-east-1")
-        roles = iam.list_roles(
-            PathPrefix="/aws-reserved/sso.amazonaws.com/", MaxItems=1
-        ).get("Roles", [])
-        if roles:
-            return True
-        iam.get_role(RoleName="AWSServiceRoleForSSO")
-        return True
-    except ClientError:
-        return False
     except Exception:  # noqa: BLE001
         return False
+
+    # Traditional AWS accounts have a root password and/or root access keys.
+    try:
+        summary = iam.get_account_summary().get("SummaryMap", {})
+        if (
+            summary.get("AccountPasswordPresent", 0) > 0
+            or summary.get("AccountAccessKeysPresent", 0) > 0
+        ):
+            return False
+    except ClientError:
+        pass
+    except Exception:  # noqa: BLE001
+        pass
+
+    for role_name in _BUILDER_ID_ROLE_NAMES:
+        try:
+            iam.get_role(RoleName=role_name)
+            return True
+        except ClientError:
+            continue
+        except Exception:  # noqa: BLE001
+            continue
+
+    return False
 
 
 def verify(creds: Creds) -> dict[str, Any]:

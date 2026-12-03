@@ -10,14 +10,10 @@ const TAG_BASE =
 
 export function AccountBadges({ account }: { account: AccountRecord }) {
   const v = account.verified;
-  const isBuilderId =
-    !!account.isBuilderId ||
-    !!v?.isBuilderId ||
-    !!v?.arn?.includes('AWSReservedSSO_') ||
-    !!v?.akPrefix?.startsWith('ASIA');
-  const isOrg = !!account.isOrg || !!v?.isOrgMember;
-  const isIam = !!v && !v.isRoot && v.arn.includes(':user/');
   const isRoot = !!v?.isRoot;
+  const isBuilderId = !isRoot && (!!account.isBuilderId || !!v?.isBuilderId);
+  const isOrg = !!account.isOrg || !!v?.isOrgMember;
+  const isIam = !!v && !isRoot && v.arn.includes(':user/');
 
   if (!isBuilderId && !isOrg && !isIam && !isRoot) return null;
 

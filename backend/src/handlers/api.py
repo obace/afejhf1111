@@ -27,7 +27,7 @@ from typing import Any, Callable
 
 from src.services import accounts, ec2, lightsail, quota
 from src.services import billing, free_tier, regions_admin, zones, network
-from src.services import bedrock_info, iam_signin, key_rotate
+from src.services import bedrock_info, iam_signin, key_rotate, root_mfa
 from src.services.lightsail_traffic import query_instance_traffic as lightsail_traffic
 from src.services.traffic import query_instance_traffic
 from src.shared.auth import extract_creds, parse_body, require_api_key
@@ -667,6 +667,24 @@ def _route_iam_keys_rotate_full(body: dict[str, Any]) -> dict[str, Any]:
     return key_rotate.rotate_full(creds)
 
 
+def _route_iam_root_mfa_status(body: dict[str, Any]) -> dict[str, Any]:
+    """Check current Root MFA device bindings (requires Root AK/SK)."""
+    creds = extract_creds(body)
+    return root_mfa.get_root_mfa_status(creds)
+
+
+def _route_iam_root_mfa_setup(body: dict[str, Any]) -> dict[str, Any]:
+    """Create or reset virtual MFA on the Root account (requires Root AK/SK)."""
+    creds = extract_creds(body)
+    reset = bool(body.get("reset", True))
+    mfa_code = body.get("mfa_code")
+    return root_mfa.setup_or_reset_root_mfa(
+        creds,
+        reset=reset,
+        mfa_code=mfa_code if isinstance(mfa_code, str) else None,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Routing table
 # ---------------------------------------------------------------------------
@@ -719,6 +737,8 @@ ROUTES: dict[tuple[str, str], tuple[Callable[[dict[str, Any]], dict[str, Any]], 
     ("POST", "/iam/keys/rotate"): (_route_iam_keys_rotate, True),
     ("POST", "/iam/keys/delete"): (_route_iam_keys_delete, True),
     ("POST", "/iam/keys/rotate-full"): (_route_iam_keys_rotate_full, True),
+    ("POST", "/iam/root-mfa/status"): (_route_iam_root_mfa_status, True),
+    ("POST", "/iam/root-mfa/setup"): (_route_iam_root_mfa_setup, True),
     ("POST", "/bedrock/info"): (_route_bedrock_info, True),
     ("POST", "/bedrock/use-case/get"): (_route_bedrock_use_case_get, True),
     ("POST", "/bedrock/use-case/submit"): (_route_bedrock_use_case_submit, True),
