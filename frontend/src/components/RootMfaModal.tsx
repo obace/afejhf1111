@@ -1,25 +1,21 @@
 /**
- * Root virtual MFA setup / reset modal.
+ * Root virtual MFA modal bound strictly to the current account card.
  *
- * Uses Root AK/SK in memory only (never persisted to accounts.json or
- * localStorage) to inspect current Root MFA bindings and either create a new
- * virtual MFA device (no MFA bound yet, AK/SK only) or deactivate existing ones
- * using the current 6-digit MFA code and bind a new one.
- * QR codes are rendered locally via `qrcode` so the Base32 seed never leaves
- * the browser except to the user's own Lambda backend.
+ * - Always uses the current card's credentials (never accepts manual AK/SK).
+ * - If the card already has a Base32 MFA seed (`mfaSecret`), immediately shows
+ *   the live 6-digit TOTP code with a bottom-right "重置 MFA" button that
+ *   auto-computes the current 6-digit code to reset MFA and saves the new seed
+ *   back to the card.
+ * - After creating or resetting MFA, displays ONLY the Base32 seed (plus saves
+ *   it into the account card's encrypted MFA field).
  */
 
-import { useEffect, useState } from 'react';
-import { useMutation } from '@tanstack/react-query';
-import QRCode from 'qrcode';
+import { useEffect, useMemo, useState } from 'react';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   AlertCircle,
   Check,
   Copy,
-  Eye,
-  EyeOff,
-  Info,
-  KeyRound,
   Loader2,
   RefreshCw,
   ShieldCheck,
@@ -27,13 +23,9 @@ import {
 import { Modal } from './ui/Modal';
 import { Button } from './ui/Button';
 import { Input } from './ui/Input';
-import {
-  api,
-  ApiError,
-  type RootMfaSetupData,
-  type RootMfaStatusData,
-} from '@/lib/api';
-import { getAccountCredentials, type AccountCredentials } from '@/lib/vault';
+import { api, ApiError, type RootMfaStatusData } from '@/lib/api';
+import { getAccountCredentials, updateAccount } from '@/lib/vault';
+import { generateTotp } from '@/lib/totp';
 import { toast } from '@/lib/toast';
 
 interface Props {
@@ -41,7 +33,6 @@ interface Props {
   onClose: () => void;
   accountId: string;
   accountAlias: string;
-  isRootAccount: boolean;
 }
 
 export function RootMfaModal({
@@ -49,56 +40,87 @@ export function RootMfaModal({
   onClose,
   accountId,
   accountAlias,
-  isRootAccount,
 }: Props) {
-  const [useCardCreds, setUseCardCreds] = useState(isRootAccount);
-  const [accessKey, setAccessKey] = useState('');
-  const [secretKey, setSecretKey] = useState('');
-  const [showSecret, setShowSecret] = useState(false);
-  const [mfaCode, setMfaCode] = useState('');
-
+  const qc = useQueryClient();
+  const [loadingCreds, setLoadingCreds] = useState(false);
+  const [cardSeed, setCardSeed] = useState<string | null>(null);
+  const [newSeed, setNewSeed] = useState<string | null>(null);
+  const [manualMfaCode, setManualMfaCode] = useState('');
+  const [needsManualCode, setNeedsManualCode] = useState(false);
   const [statusData, setStatusData] = useState<RootMfaStatusData | null>(null);
-  const [setupResult, setSetupResult] = useState<RootMfaSetupData | null>(null);
-  const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [copiedField, setCopiedField] = useState<'seed' | 'uri' | null>(null);
+  const [copiedField, setCopiedField] = useState<'code' | 'seed' | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
-  // Zero-persistence: wipe all sensitive inputs and seeds whenever modal opens/closes.
+  const activeSeed = newSeed || cardSeed;
+
+  // Load current card's encrypted MFA seed (if configured) on open.
   useEffect(() => {
-    setUseCardCreds(isRootAccount);
-    setAccessKey('');
-    setSecretKey('');
-    setShowSecret(false);
-    setMfaCode('');
+    if (!open) {
+      setLoadingCreds(false);
+      setCardSeed(null);
+      setNewSeed(null);
+      setManualMfaCode('');
+      setNeedsManualCode(false);
+      setStatusData(null);
+      setError(null);
+      setCopiedField(null);
+      return;
+    }
+    let cancelled = false;
+    setLoadingCreds(true);
+    setNewSeed(null);
+    setManualMfaCode('');
+    setNeedsManualCode(false);
     setStatusData(null);
-    setSetupResult(null);
-    setQrDataUrl(null);
     setError(null);
     setCopiedField(null);
-  }, [open, accountId, isRootAccount]);
+    void getAccountCredentials(accountId)
+      .then((creds) => {
+        if (!cancelled) {
+          setCardSeed(creds.mfaSecret?.trim() || null);
+        }
+      })
+      .catch((e) => {
+        if (!cancelled) {
+          setError((e as Error).message || '读取当前卡片凭证失败');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingCreds(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, accountId]);
 
-  async function resolveRootCreds(): Promise<AccountCredentials> {
-    if (useCardCreds && isRootAccount) {
-      return getAccountCredentials(accountId);
+  // Tick every second while displaying a live 6-digit TOTP code.
+  useEffect(() => {
+    if (!open || !activeSeed) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [open, activeSeed]);
+
+  const totp = useMemo(() => {
+    if (!activeSeed) return null;
+    try {
+      return generateTotp(activeSeed, nowMs);
+    } catch {
+      return null;
     }
-    const ak = accessKey.trim();
-    const sk = secretKey.trim();
-    if (!ak || !sk) {
-      throw new Error('请填写 Root 账号的 Access Key 和 Secret Key');
-    }
-    if (!ak.startsWith('AKIA') && !ak.startsWith('ASIA')) {
-      throw new Error('Access Key 格式不正确（应以 AKIA 开头）');
-    }
-    return { accessKey: ak, secretKey: sk };
-  }
+  }, [activeSeed, nowMs]);
 
   const statusMut = useMutation({
     mutationFn: async () => {
-      const creds = await resolveRootCreds();
+      const creds = await getAccountCredentials(accountId);
       return api.iamRootMfaStatus(creds);
     },
     onSuccess: (data) => {
       setStatusData(data);
+      if (data.has_mfa && !activeSeed) {
+        setNeedsManualCode(true);
+      }
       setError(null);
     },
     onError: (err) => {
@@ -112,51 +134,58 @@ export function RootMfaModal({
 
   const setupMut = useMutation({
     mutationFn: async () => {
-      const creds = await resolveRootCreds();
-      const code = mfaCode.trim().replace(/\s+/g, '');
-      if (code && !/^\d{6}$/.test(code)) {
-        throw new Error('当前 MFA 验证码格式应为 6 位数字');
+      const creds = await getAccountCredentials(accountId);
+      let codeToSend: string | undefined;
+      if (activeSeed) {
+        // Auto-compute current 6-digit code from stored Base32 seed
+        codeToSend = generateTotp(activeSeed, Date.now()).code;
+      } else {
+        const cleaned = manualMfaCode.trim().replace(/\s+/g, '');
+        if (cleaned) {
+          if (!/^\d{6}$/.test(cleaned)) {
+            throw new Error('当前 MFA 验证码格式应为 6 位数字');
+          }
+          codeToSend = cleaned;
+        }
       }
-      return api.iamRootMfaSetup(creds, true, code || undefined);
+      return api.iamRootMfaSetup(creds, true, codeToSend);
     },
     onSuccess: async (data) => {
-      setSetupResult(data);
-      setMfaCode('');
-      setStatusData({
-        account_id: data.account_id,
-        arn: `arn:aws:iam::${data.account_id}:root`,
-        has_mfa: true,
-        devices: [
-          {
-            serial_number: data.serial_number,
-            enable_date: new Date().toISOString(),
-            is_virtual: true,
-          },
-        ],
-      });
+      const seed = data.secret_seed.trim();
+      setNewSeed(seed);
+      setCardSeed(seed);
+      setManualMfaCode('');
+      setNeedsManualCode(false);
+      setStatusData(null);
       setError(null);
       try {
-        const url = await QRCode.toDataURL(data.otpauth_uri, {
-          width: 200,
-          margin: 2,
-          errorCorrectionLevel: 'M',
-        });
-        setQrDataUrl(url);
-      } catch {
-        setQrDataUrl(null);
+        await updateAccount(accountId, { mfaSecret: seed });
+        await qc.invalidateQueries({ queryKey: ['accounts'] });
+      } catch (saveErr) {
+        toast.error(
+          `MFA 已生效，但写入账号卡片失败: ${(saveErr as Error).message}`,
+        );
+        return;
       }
-      toast.success(data.had_existing_mfa ? 'Root MFA 已重置' : 'Root MFA 已创建');
+      toast.success(
+        data.had_existing_mfa
+          ? 'Root MFA 已重置并写入卡片'
+          : 'Root MFA 已新建并写入卡片',
+      );
     },
     onError: (err) => {
-      setError(
+      const msg =
         err instanceof ApiError
           ? err.message
-          : (err as Error).message || '设置 / 重置 MFA 失败',
-      );
+          : (err as Error).message || '设置 / 重置 MFA 失败';
+      if (!activeSeed && (msg.includes('6 位') || msg.includes('已绑定 MFA'))) {
+        setNeedsManualCode(true);
+      }
+      setError(msg);
     },
   });
 
-  async function handleCopy(text: string, field: 'seed' | 'uri') {
+  async function handleCopy(text: string, field: 'code' | 'seed') {
     try {
       await navigator.clipboard.writeText(text);
       setCopiedField(field);
@@ -167,125 +196,129 @@ export function RootMfaModal({
     }
   }
 
-  const busy = statusMut.isPending || setupMut.isPending;
-
-  const actionLabel = setupMut.isPending
-    ? statusData?.has_mfa
-      ? '重置中…'
-      : '创建中…'
-    : setupResult
-      ? '重新重置 MFA'
-      : statusData
-        ? statusData.has_mfa
-          ? '重置 MFA'
-          : '新建 MFA'
-        : '新建 / 重置 MFA';
+  const busy = loadingCreds || statusMut.isPending || setupMut.isPending;
 
   return (
     <Modal
       open={open}
       onClose={onClose}
-      title="Root 虚拟 MFA 管理"
+      title="MFA"
       description={accountAlias}
-      size="md"
+      size="sm"
     >
       <div className="space-y-3.5">
-        <div className="flex items-start gap-2 rounded-lg bg-white/[0.03] p-3 text-xs text-[var(--color-fg-secondary)]">
-          <Info size={14} className="mt-0.5 shrink-0 text-[var(--color-accent-400)]" />
-          <div className="space-y-1 leading-relaxed">
-            <p>
-              通过 AWS <strong className="text-[var(--color-fg-primary)]">Root 账号的 AK / SK</strong> 直接调用 IAM API：无 MFA 时可免验证直接新建并激活；若账号已绑定 MFA，需填入当前 6 位 MFA 验证码解绑旧设备后再绑定新设备。
-            </p>
-            <p className="text-[var(--color-fg-muted)]">
-              输入的 Root AK/SK、验证码与生成的密钥仅在本次请求内存中流转，绝不写入本地配置或浏览器缓存。
-            </p>
-          </div>
-        </div>
-
-        {isRootAccount && (
-          <div className="flex items-center gap-2 rounded-lg border border-[var(--color-border-glass)] bg-white/[0.02] p-1 text-xs">
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => {
-                setUseCardCreds(true);
-                setError(null);
-              }}
-              className={`flex-1 rounded-md px-2.5 py-1.5 font-medium transition ${
-                useCardCreds
-                  ? 'bg-[var(--color-accent-500)]/20 text-[var(--color-accent-300)]'
-                  : 'text-[var(--color-fg-secondary)] hover:text-[var(--color-fg-primary)]'
-              }`}
-            >
-              使用当前卡片 Root 密钥
-            </button>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => {
-                setUseCardCreds(false);
-                setError(null);
-              }}
-              className={`flex-1 rounded-md px-2.5 py-1.5 font-medium transition ${
-                !useCardCreds
-                  ? 'bg-[var(--color-accent-500)]/20 text-[var(--color-accent-300)]'
-                  : 'text-[var(--color-fg-secondary)] hover:text-[var(--color-fg-primary)]'
-              }`}
-            >
-              手动输入 Root 密钥
-            </button>
+        {loadingCreds && (
+          <div className="flex items-center justify-center gap-2 py-6 text-xs text-[var(--color-fg-muted)]">
+            <Loader2 size={14} className="animate-spin" />
+            <span>正在读取账号信息…</span>
           </div>
         )}
 
-        {(!isRootAccount || !useCardCreds) && (
-          <div className="space-y-2.5">
-            <Input
-              label="Root Access Key"
-              name="root_ak"
-              value={accessKey}
-              onChange={(e) => setAccessKey(e.target.value)}
-              placeholder="AKIA..."
-              autoComplete="off"
-              spellCheck={false}
-              disabled={busy}
-              leadingIcon={<KeyRound size={14} />}
-            />
-            <Input
-              label="Root Secret Key"
-              name="root_sk"
-              type={showSecret ? 'text' : 'password'}
-              value={secretKey}
-              onChange={(e) => setSecretKey(e.target.value)}
-              placeholder="输入 Root 账号 Secret Access Key"
-              autoComplete="off"
-              spellCheck={false}
-              disabled={busy}
-              trailingSlot={
-                <button
-                  type="button"
-                  onClick={() => setShowSecret((v) => !v)}
-                  className="text-[var(--color-fg-muted)] hover:text-[var(--color-fg-primary)]"
-                  aria-label={showSecret ? '隐藏 Secret Key' : '显示 Secret Key'}
+        {/* Saved Base32 seed exists -> immediately display 6-digit TOTP + bottom-right Reset MFA button */}
+        {!loadingCreds && activeSeed && totp && (
+          <div className="rounded-xl border border-[var(--color-border-glass)] bg-white/[0.03] p-4">
+            <div className="flex items-center justify-between text-[11px] text-[var(--color-fg-muted)]">
+              <span>当前动态验证码 (TOTP)</span>
+              <span>{totp.remainingSeconds}s 后刷新</span>
+            </div>
+
+            <div className="mt-2.5 flex items-end justify-between gap-3">
+              <button
+                type="button"
+                onClick={() => handleCopy(totp.code, 'code')}
+                title="点击复制 6 位验证码"
+                className="group flex items-center gap-2 text-left"
+              >
+                <span className="font-mono text-3xl font-bold tracking-[0.22em] text-[var(--color-fg-primary)] tabular-nums">
+                  {totp.code}
+                </span>
+                <span className="text-[var(--color-fg-muted)] group-hover:text-[var(--color-accent-300)]">
+                  {copiedField === 'code' ? (
+                    <Check size={15} className="text-emerald-400" />
+                  ) : (
+                    <Copy size={14} />
+                  )}
+                </span>
+              </button>
+
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => setupMut.mutate()}
+                loading={setupMut.isPending}
+                disabled={busy}
+                leadingIcon={
+                  !setupMut.isPending ? <RefreshCw size={12} /> : undefined
+                }
+              >
+                {setupMut.isPending ? '重置中…' : '重置 MFA'}
+              </Button>
+            </div>
+          </div>
+        )}
+
+        {/* Newly created/reset MFA -> display ONLY Base32 secret seed (and it has been saved to the card) */}
+        {!loadingCreds && newSeed && (
+          <div className="space-y-2 rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-3.5 text-xs">
+            <div className="flex items-center justify-between text-[11px] text-emerald-300">
+              <span className="font-medium">Base32 密钥种子（已写入账号卡片）</span>
+              <button
+                type="button"
+                onClick={() => handleCopy(newSeed, 'seed')}
+                className="inline-flex items-center gap-1 text-[var(--color-accent-300)] hover:underline"
+              >
+                {copiedField === 'seed' ? <Check size={12} /> : <Copy size={12} />}
+                {copiedField === 'seed' ? '已复制' : '复制'}
+              </button>
+            </div>
+            <div className="break-all rounded bg-[var(--color-bg-base)] px-2.5 py-2 font-mono text-xs text-[var(--color-fg-primary)] select-all">
+              {newSeed}
+            </div>
+          </div>
+        )}
+
+        {/* No saved Base32 seed yet -> create / reset using current card's Root AK/SK */}
+        {!loadingCreds && !activeSeed && (
+          <>
+            <p className="rounded-lg bg-white/[0.03] p-3 text-xs leading-relaxed text-[var(--color-fg-secondary)]">
+              当前卡片尚未填写 MFA 密钥种子。将直接使用当前卡片的 Root 密钥：无 MFA 时自动新建并写入卡片；若已有 MFA，需填入当前 6 位验证码完成重置。
+            </p>
+
+            {needsManualCode && (
+              <Input
+                label="当前 6 位 MFA 验证码"
+                name="current_mfa_code"
+                value={manualMfaCode}
+                onChange={(e) => setManualMfaCode(e.target.value)}
+                placeholder="输入当前 6 位数字验证码"
+                inputMode="numeric"
+                maxLength={6}
+                autoComplete="one-time-code"
+                disabled={busy}
+                leadingIcon={<ShieldCheck size={14} />}
+              />
+            )}
+
+            {statusData && (
+              <div className="flex items-center justify-between rounded-lg border border-[var(--color-border-glass)] bg-white/[0.02] px-3 py-2 text-xs">
+                <span className="text-[var(--color-fg-muted)]">
+                  账号 <span className="font-mono text-[var(--color-fg-primary)]">{statusData.account_id}</span>
+                </span>
+                <span
+                  className={
+                    statusData.has_mfa
+                      ? 'rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-300'
+                      : 'rounded bg-emerald-500/15 px-1.5 py-0.5 text-emerald-300'
+                  }
                 >
-                  {showSecret ? <EyeOff size={14} /> : <Eye size={14} />}
-                </button>
-              }
-            />
-          </div>
+                  {statusData.has_mfa
+                    ? `已绑定 ${statusData.devices.length} 个 MFA`
+                    : '未绑定 MFA'}
+                </span>
+              </div>
+            )}
+          </>
         )}
-
-        <Input
-          label="当前 MFA 验证码 (仅重置已有 MFA 时需要)"
-          name="current_mfa_code"
-          value={mfaCode}
-          onChange={(e) => setMfaCode(e.target.value)}
-          placeholder="无 MFA 留空即可；已有 MFA 请填 6 位数字"
-          inputMode="numeric"
-          maxLength={6}
-          autoComplete="one-time-code"
-          disabled={busy}
-          leadingIcon={<ShieldCheck size={14} />}
-        />
 
         {error && (
           <div className="flex items-start gap-2 rounded-lg border border-[var(--color-status-error)]/40 bg-[var(--color-status-error)]/10 p-3 text-xs text-[var(--color-status-error)]">
@@ -294,152 +327,42 @@ export function RootMfaModal({
           </div>
         )}
 
-        {statusData && !setupResult && (
-          <div className="space-y-2 rounded-lg border border-[var(--color-border-glass)] bg-white/[0.02] p-3 text-xs">
-            <div className="flex items-center justify-between">
-              <span className="text-[var(--color-fg-muted)]">
-                账号 ID: <span className="font-mono text-[var(--color-fg-primary)]">{statusData.account_id}</span>
-              </span>
-              <span
-                className={
-                  statusData.has_mfa
-                    ? 'rounded bg-amber-500/15 px-1.5 py-0.5 font-medium text-amber-300'
-                    : 'rounded bg-emerald-500/15 px-1.5 py-0.5 font-medium text-emerald-300'
-                }
-              >
-                {statusData.has_mfa
-                  ? `已绑定 ${statusData.devices.length} 个 MFA（重置需验证码）`
-                  : '未绑定 MFA（可直接新建）'}
-              </span>
-            </div>
-            {statusData.devices.length > 0 && (
-              <ul className="space-y-1 pt-1 font-mono text-[11px] text-[var(--color-fg-secondary)]">
-                {statusData.devices.map((d) => (
-                  <li key={d.serial_number} className="break-all">
-                    • {d.serial_number} ({d.is_virtual ? '虚拟 MFA' : '硬件 / Passkey'})
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
-        )}
-
-        {setupResult && (
-          <div className="space-y-3 rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-3.5 text-xs">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 font-medium text-emerald-300">
-                <ShieldCheck size={15} />
-                <span>
-                  {setupResult.had_existing_mfa
-                    ? `已重置 Root 虚拟 MFA（已解绑 ${setupResult.replaced_serials.length} 个旧设备）`
-                    : '已新建并激活 Root 虚拟 MFA'}
-                </span>
-              </div>
-              <span className="font-mono text-[11px] text-[var(--color-fg-muted)]">
-                {setupResult.account_id}
-              </span>
-            </div>
-
-            {qrDataUrl && (
-              <div className="flex justify-center py-1">
-                <div className="rounded-lg bg-white p-2 shadow-sm">
-                  <img
-                    src={qrDataUrl}
-                    alt="AWS Root MFA QR Code"
-                    className="size-44"
-                  />
-                </div>
-              </div>
-            )}
-
-            <div className="space-y-2">
-              <div>
-                <div className="mb-1 flex items-center justify-between text-[11px] text-[var(--color-fg-muted)]">
-                  <span>Base32 密钥种子（可手动导入验证器）</span>
-                  <button
-                    type="button"
-                    onClick={() => handleCopy(setupResult.secret_seed, 'seed')}
-                    className="inline-flex items-center gap-1 text-[var(--color-accent-300)] hover:underline"
-                  >
-                    {copiedField === 'seed' ? <Check size={12} /> : <Copy size={12} />}
-                    {copiedField === 'seed' ? '已复制' : '复制密钥'}
-                  </button>
-                </div>
-                <div className="break-all rounded bg-[var(--color-bg-base)] px-2.5 py-2 font-mono text-xs text-[var(--color-fg-primary)] select-all">
-                  {setupResult.secret_seed}
-                </div>
-              </div>
-
-              <div>
-                <div className="mb-1 flex items-center justify-between text-[11px] text-[var(--color-fg-muted)]">
-                  <span>设备 SerialNumber</span>
-                </div>
-                <div className="break-all rounded bg-[var(--color-bg-base)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--color-fg-secondary)] select-all">
-                  {setupResult.serial_number}
-                </div>
-              </div>
-
-              <div>
-                <div className="mb-1 flex items-center justify-between text-[11px] text-[var(--color-fg-muted)]">
-                  <span>otpauth URI</span>
-                  <button
-                    type="button"
-                    onClick={() => handleCopy(setupResult.otpauth_uri, 'uri')}
-                    className="inline-flex items-center gap-1 text-[var(--color-accent-300)] hover:underline"
-                  >
-                    {copiedField === 'uri' ? <Check size={12} /> : <Copy size={12} />}
-                    {copiedField === 'uri' ? '已复制' : '复制 URI'}
-                  </button>
-                </div>
-                <div className="break-all rounded bg-[var(--color-bg-base)] px-2.5 py-1.5 font-mono text-[10px] leading-relaxed text-[var(--color-fg-muted)] select-all">
-                  {setupResult.otpauth_uri}
-                </div>
-              </div>
-            </div>
-
-            {setupResult.skipped_non_virtual.length > 0 && (
-              <p className="text-[11px] text-amber-300">
-                注：以下硬件/Passkey MFA 设备已解绑，但未调用虚拟设备删除：{setupResult.skipped_non_virtual.join(', ')}
-              </p>
-            )}
-
-            <p className="text-[11px] text-amber-300/90">
-              重要提示：密钥仅在当前页面内存中显示，关闭弹窗后将立即清除，请先扫码或复制保存到 1Password / Bitwarden / Google Authenticator。
-            </p>
-          </div>
-        )}
-
+        {/* Footer */}
         <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
           <Button type="button" variant="ghost" size="sm" onClick={onClose} disabled={busy}>
             关闭
           </Button>
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            onClick={() => statusMut.mutate()}
-            loading={statusMut.isPending}
-            disabled={busy}
-            leadingIcon={!statusMut.isPending ? <RefreshCw size={13} /> : undefined}
-          >
-            检测 MFA 状态
-          </Button>
-          <Button
-            type="button"
-            size="sm"
-            onClick={() => setupMut.mutate()}
-            loading={setupMut.isPending}
-            disabled={busy}
-            leadingIcon={
-              setupMut.isPending ? (
-                <Loader2 size={13} className="animate-spin" />
-              ) : (
-                <ShieldCheck size={13} />
-              )
-            }
-          >
-            {actionLabel}
-          </Button>
+          {!loadingCreds && !activeSeed && (
+            <>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => statusMut.mutate()}
+                loading={statusMut.isPending}
+                disabled={busy}
+                leadingIcon={!statusMut.isPending ? <RefreshCw size={13} /> : undefined}
+              >
+                检测状态
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => setupMut.mutate()}
+                loading={setupMut.isPending}
+                disabled={busy}
+                leadingIcon={
+                  !setupMut.isPending ? <ShieldCheck size={13} /> : undefined
+                }
+              >
+                {setupMut.isPending
+                  ? '处理中…'
+                  : statusData?.has_mfa || needsManualCode
+                    ? '重置 MFA'
+                    : '新建 MFA'}
+              </Button>
+            </>
+          )}
         </div>
       </div>
     </Modal>

@@ -240,6 +240,7 @@ export interface AccountMetaDTO {
   verified: any | null;
   quota: any | null;
   pinnedRegion: string | null;
+  hasMfaSecret?: boolean;
   createdAt: number;
   updatedAt: number;
 }
@@ -263,7 +264,7 @@ export const accountsApi = {
   update: (input: Record<string, unknown>) => dPost<AccountMetaDTO>('/accounts/update', input),
   remove: (id: string) => dPost<{ ok: true }>('/accounts/delete', { id }),
   creds: (id: string) =>
-    dPost<{ accessKey: string; secretKey: string; sessionToken?: string }>('/accounts/creds', { id }),
+    dPost<{ accessKey: string; secretKey: string; sessionToken?: string; mfaSecret?: string }>('/accounts/creds', { id }),
   quota: (id: string, quota: Record<string, unknown>) =>
     dPost<AccountMetaDTO>('/accounts/quota', { id, quota }),
   import: (accounts: Record<string, unknown>[]) =>

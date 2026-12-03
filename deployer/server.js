@@ -275,6 +275,7 @@ function accountMeta(a) {
     monitorVcpu: !!a.monitorVcpu,
     isBuilderId: !!a.isBuilderId,
     isOrg: !!a.isOrg,
+    hasMfaSecret: !!a.mfa,
     vcpuValue: a.vcpuValue ?? null,
     vcpuCheckedAt: a.vcpuCheckedAt ?? null,
     createdAt: a.createdAt,
@@ -470,6 +471,9 @@ function buildAccountRecord(input) {
     ak: encryptSecret(input.accessKey),
     sk: encryptSecret(input.secretKey),
     st: input.sessionToken ? encryptSecret(input.sessionToken) : null,
+    mfa: typeof input.mfaSecret === 'string' && input.mfaSecret.trim()
+      ? encryptSecret(input.mfaSecret.trim().replace(/\s+/g, '').toUpperCase())
+      : null,
     verified: input.verified || null,
     quota: input.quota || null,
     pinnedRegion: input.pinnedRegion || null,
@@ -1342,6 +1346,12 @@ const server = http.createServer(async (req, res) => {
       rec.sk = encryptSecret(body.secretKey);
       rec.st = body.sessionToken ? encryptSecret(body.sessionToken) : null;
     }
+    if (body.mfaSecret !== undefined) {
+      const cleanedMfa = typeof body.mfaSecret === 'string'
+        ? body.mfaSecret.trim().replace(/\s+/g, '').toUpperCase()
+        : '';
+      rec.mfa = cleanedMfa ? encryptSecret(cleanedMfa) : null;
+    }
     rec.updatedAt = Date.now();
     saveStore();
     // Establish a baseline immediately when monitoring is switched on.
@@ -1366,6 +1376,7 @@ const server = http.createServer(async (req, res) => {
     try {
       const payload = { accessKey: decryptSecret(rec.ak), secretKey: decryptSecret(rec.sk) };
       if (rec.st) payload.sessionToken = decryptSecret(rec.st);
+      if (rec.mfa) payload.mfaSecret = decryptSecret(rec.mfa);
       return json(res, 200, payload, origin);
     } catch {
       return json(res, 500, { error: 'DecryptError', message: '解密失败(DEK 可能已变更)' }, origin);

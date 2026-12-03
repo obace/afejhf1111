@@ -244,7 +244,6 @@ export function AccountCard({
             localAccountId={account.id}
             accountAlias={account.alias}
             defaultRegion={account.defaultRegion}
-            isRootAccount={!!account.verified?.isRoot}
           />
         </div>
       </footer>
@@ -260,12 +259,10 @@ function CardMenu({
   localAccountId,
   accountAlias,
   defaultRegion,
-  isRootAccount,
 }: {
   localAccountId: string;
   accountAlias: string;
   defaultRegion: string;
-  isRootAccount: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [billingOpen, setBillingOpen] = useState(false);
@@ -443,7 +440,6 @@ function CardMenu({
         onClose={() => setRootMfaOpen(false)}
         accountId={localAccountId}
         accountAlias={accountAlias}
-        isRootAccount={isRootAccount}
       />
     </div>
   );

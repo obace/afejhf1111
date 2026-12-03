@@ -5,57 +5,30 @@
  *   1. Call POST /accounts/verify with the entered AK/SK.
  *      - If AWS rejects them we show an inline error and keep the form open.
  *      - If they verify, we cache the returned identity metadata.
- *   2. Persist via vault.addAccount / vault.updateAccount (encrypts AK/SK).
+ *   2. Persist via vault.addAccount / vault.updateAccount (encrypts AK/SK & optional MFA seed).
  *   3. Invalidate the account list query so the parent re-renders.
  *
- * The Secret Key field is masked by default with a show/hide toggle.
+ * The Secret Key and MFA seed fields are masked by default with a show/hide toggle.
  */
 
 import { useEffect, useState, type FormEvent } from 'react';
-import { Eye, EyeOff, AlertCircle, KeyRound, Lock, MapPin, Tag, Layers, Share2, ShieldCheck, ClipboardPaste } from 'lucide-react';
+import { Eye, EyeOff, AlertCircle, KeyRound, Lock, MapPin, Tag, Layers, Share2, ShieldCheck } from 'lucide-react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Modal } from './ui/Modal';
 import { Input } from './ui/Input';
 import { Button } from './ui/Button';
-import { addAccount, listGroups, updateAccount, type AccountInput } from '@/lib/vault';
+import { addAccount, getAccountCredentials, listGroups, updateAccount, type AccountInput } from '@/lib/vault';
 import { type AccountRecord } from '@/lib/db';
 import { api, ApiError } from '@/lib/api';
 import { REGIONS, regionInfo } from '@/lib/regions';
 import { listDeployments } from '@/lib/deployer';
+import { isValidBase32, normalizeBase32 } from '@/lib/totp';
 
 interface Props {
   open: boolean;
   onClose: () => void;
   /** When provided, the modal is in edit mode. */
   account?: AccountRecord;
-}
-
-function parseCredentialSnippet(raw: string): {
-  accessKey?: string;
-  secretKey?: string;
-  sessionToken?: string;
-} {
-  const grab = (patterns: RegExp[]) => {
-    for (const re of patterns) {
-      const m = raw.match(re);
-      if (m && m[1]) return m[1].trim().replace(/^["']|["']$/g, '');
-    }
-    return undefined;
-  };
-  return {
-    accessKey: grab([
-      /AWS_ACCESS_KEY_ID\s*=\s*["']?([^"'\s\r\n]+)/i,
-      /aws_access_key_id\s*=\s*["']?([^"'\s\r\n]+)/i,
-    ]),
-    secretKey: grab([
-      /AWS_SECRET_ACCESS_KEY\s*=\s*["']?([^"'\s\r\n]+)/i,
-      /aws_secret_access_key\s*=\s*["']?([^"'\s\r\n]+)/i,
-    ]),
-    sessionToken: grab([
-      /AWS_SESSION_TOKEN\s*=\s*["']?([^"'\s\r\n]+)/i,
-      /aws_session_token\s*=\s*["']?([^"'\s\r\n]+)/i,
-    ]),
-  };
 }
 
 export function AccountFormModal({ open, onClose, account }: Props) {
@@ -77,9 +50,9 @@ export function AccountFormModal({ open, onClose, account }: Props) {
   const [alias, setAlias] = useState('');
   const [accessKey, setAccessKey] = useState('');
   const [secretKey, setSecretKey] = useState('');
-  const [sessionToken, setSessionToken] = useState('');
-  const [pasteOpen, setPasteOpen] = useState(false);
-  const [pasteText, setPasteText] = useState('');
+  const [mfaSecret, setMfaSecret] = useState('');
+  const [mfaLoaded, setMfaLoaded] = useState(false);
+  const [mfaTouched, setMfaTouched] = useState(false);
   const [defaultRegion, setDefaultRegion] = useState('us-east-1');
   const [group, setGroup] = useState('');
   const [note, setNote] = useState('');
@@ -91,29 +64,46 @@ export function AccountFormModal({ open, onClose, account }: Props) {
   // Repopulate fields when (re)opening for editing.
   useEffect(() => {
     if (!open) return;
+    let cancelled = false;
     setError(null);
     setShowSecret(false);
-    setPasteOpen(false);
-    setPasteText('');
+    setMfaTouched(false);
     if (account) {
       setAlias(account.alias);
-      setAccessKey('');                      // never display existing AK
-      setSecretKey('');                      // never display existing SK
-      setSessionToken('');
+      setAccessKey(''); // never display existing AK
+      setSecretKey(''); // never display existing SK
+      setMfaSecret('');
+      setMfaLoaded(!account.hasMfaSecret);
       setDefaultRegion(account.defaultRegion);
       setGroup(account.group ?? '');
       setNote(account.note ?? '');
       setPinnedRegion(account.pinnedRegion ?? '');
+      if (account.hasMfaSecret) {
+        void getAccountCredentials(account.id)
+          .then((creds) => {
+            if (!cancelled) {
+              setMfaSecret(creds.mfaSecret ?? '');
+              setMfaLoaded(true);
+            }
+          })
+          .catch(() => {
+            if (!cancelled) setMfaLoaded(false);
+          });
+      }
     } else {
       setAlias('');
       setAccessKey('');
       setSecretKey('');
-      setSessionToken('');
+      setMfaSecret('');
+      setMfaLoaded(true);
       setDefaultRegion('us-east-1');
       setGroup('');
       setNote('');
       setPinnedRegion('');
     }
+    return () => {
+      cancelled = true;
+    };
   }, [open, account]);
 
   async function onSubmit(e: FormEvent) {
@@ -123,7 +113,8 @@ export function AccountFormModal({ open, onClose, account }: Props) {
     // Edit mode: AK/SK only re-encrypted if provided
     const trimmedAk = accessKey.trim();
     const trimmedSk = secretKey.trim();
-    const trimmedSt = sessionToken.trim();
+    const rawMfa = mfaSecret.trim();
+    const normalizedMfa = rawMfa ? normalizeBase32(rawMfa) : '';
     const credsProvided = trimmedAk.length > 0 || trimmedSk.length > 0;
     if (!isEdit && !credsProvided) {
       setError('请填写 Access Key 与 Secret Key');
@@ -131,6 +122,10 @@ export function AccountFormModal({ open, onClose, account }: Props) {
     }
     if (credsProvided && (!trimmedAk || !trimmedSk)) {
       setError('Access Key 与 Secret Key 必须同时填写');
+      return;
+    }
+    if (rawMfa && !isValidBase32(rawMfa)) {
+      setError('MFA 密钥种子格式不正确（应为至少 16 位的 Base32 字符 A-Z / 2-7）');
       return;
     }
 
@@ -144,7 +139,6 @@ export function AccountFormModal({ open, onClose, account }: Props) {
           const v = await api.verify({
             accessKey: trimmedAk,
             secretKey: trimmedSk,
-            ...(trimmedSt ? { sessionToken: trimmedSt } : {}),
           });
           verified = {
             accountId: v.account_id,
@@ -159,7 +153,7 @@ export function AccountFormModal({ open, onClose, account }: Props) {
           };
         } catch (e) {
           if (e instanceof ApiError && e.code === 'InvalidCredentials') {
-            setError('AWS 拒绝了这组凭证,请检查 AK/SK 或 Session Token');
+            setError('AWS 拒绝了这组凭证,请检查 AK / SK');
             return;
           } else if (e instanceof ApiError && e.code === 'NotConfigured') {
             // 首次添加时可能还没有后端节点，跳过验证直接保存
@@ -172,6 +166,7 @@ export function AccountFormModal({ open, onClose, account }: Props) {
       }
 
       if (isEdit && account) {
+        const canSaveMfa = mfaLoaded || mfaTouched;
         await updateAccount(account.id, {
           alias,
           defaultRegion,
@@ -180,7 +175,7 @@ export function AccountFormModal({ open, onClose, account }: Props) {
           pinnedRegion: pinnedRegion || null,
           accessKey: credsProvided ? trimmedAk : undefined,
           secretKey: credsProvided ? trimmedSk : undefined,
-          sessionToken: credsProvided ? trimmedSt : undefined,
+          mfaSecret: canSaveMfa ? (normalizedMfa || null) : undefined,
           verified,
         });
       } else {
@@ -188,7 +183,7 @@ export function AccountFormModal({ open, onClose, account }: Props) {
           alias,
           accessKey: trimmedAk,
           secretKey: trimmedSk,
-          ...(trimmedSt ? { sessionToken: trimmedSt } : {}),
+          ...(normalizedMfa ? { mfaSecret: normalizedMfa } : {}),
           defaultRegion,
           group: group || undefined,
           note: note || undefined,
@@ -214,7 +209,7 @@ export function AccountFormModal({ open, onClose, account }: Props) {
       description={
         isEdit
           ? '留空 AK / SK 表示保留现有凭证'
-          : '凭证将通过 AWS 验证后再保存'
+          : '仅支持长期 AK / SK，凭证将通过 AWS 验证后再保存'
       }
     >
       <form onSubmit={onSubmit} className="space-y-4">
@@ -229,46 +224,13 @@ export function AccountFormModal({ open, onClose, account }: Props) {
           leadingIcon={<Tag size={14} />}
         />
 
-        <div className="flex items-center justify-between">
-          <span className="text-xs text-[var(--color-fg-muted)]">
-            支持长期 AK/SK 及 Builder ID / STS 临时凭证
-          </span>
-          <button
-            type="button"
-            onClick={() => setPasteOpen((p) => !p)}
-            className="flex items-center gap-1 text-xs text-[var(--color-accent-400)] hover:underline"
-          >
-            <ClipboardPaste size={12} />
-            {pasteOpen ? '收起快速粘贴' : '快速粘贴 CLI / STS 凭证'}
-          </button>
-        </div>
-
-        {pasteOpen && (
-          <div className="space-y-2 rounded-lg border border-[var(--color-border-glass)] bg-white/[0.02] p-2.5">
-            <textarea
-              rows={3}
-              value={pasteText}
-              onChange={(e) => {
-                const v = e.target.value;
-                setPasteText(v);
-                const parsed = parseCredentialSnippet(v);
-                if (parsed.accessKey) setAccessKey(parsed.accessKey);
-                if (parsed.secretKey) setSecretKey(parsed.secretKey);
-                if (parsed.sessionToken) setSessionToken(parsed.sessionToken);
-              }}
-              placeholder={'粘贴 export AWS_ACCESS_KEY_ID=... / AWS_SECRET_ACCESS_KEY=... / AWS_SESSION_TOKEN=...'}
-              className="w-full rounded border border-[var(--color-border-glass)] bg-transparent p-2 font-mono text-xs outline-none focus:border-[var(--color-accent-500)]"
-            />
-          </div>
-        )}
-
         <Input
           label="Access Key"
           name="access-key"
           required={!isEdit}
           value={accessKey}
           onChange={(e) => setAccessKey(e.target.value)}
-          placeholder="AKIA... 或 ASIA..."
+          placeholder="AKIA..."
           autoComplete="off"
           spellCheck={false}
           leadingIcon={<KeyRound size={14} />}
@@ -299,15 +261,29 @@ export function AccountFormModal({ open, onClose, account }: Props) {
         />
 
         <Input
-          label="Session Token (可选，STS / Builder ID 临时凭证)"
-          name="session-token"
+          label="MFA (可选，Base32 密钥种子)"
+          name="mfa-secret"
           type={showSecret ? 'text' : 'password'}
-          value={sessionToken}
-          onChange={(e) => setSessionToken(e.target.value)}
-          placeholder="仅临时凭证 (ASIA...) 需要填写，长期密钥留空"
+          value={mfaSecret}
+          onChange={(e) => {
+            setMfaSecret(e.target.value);
+            setMfaTouched(true);
+          }}
+          placeholder="可手动填写虚拟 MFA 的 Base32 密钥种子，留空表示不设置"
           autoComplete="off"
           spellCheck={false}
           leadingIcon={<ShieldCheck size={14} />}
+          trailingSlot={
+            <button
+              type="button"
+              onClick={() => setShowSecret((s) => !s)}
+              className="text-[var(--color-fg-muted)] hover:text-[var(--color-fg-primary)]"
+              aria-label={showSecret ? '隐藏' : '显示'}
+              tabIndex={-1}
+            >
+              {showSecret ? <EyeOff size={14} /> : <Eye size={14} />}
+            </button>
+          }
         />
 
         <div>

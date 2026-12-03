@@ -19,6 +19,7 @@ export interface AccountCredentials {
   accessKey: string;
   secretKey: string;
   sessionToken?: string;
+  mfaSecret?: string;
 }
 
 export interface AccountInput {
@@ -26,6 +27,7 @@ export interface AccountInput {
   accessKey: string;
   secretKey: string;
   sessionToken?: string;
+  mfaSecret?: string | null;
   defaultRegion: string;
   group?: string;
   note?: string;
@@ -34,6 +36,7 @@ export interface AccountInput {
   monitorVcpu?: boolean;
   isBuilderId?: boolean;
   isOrg?: boolean;
+  hasMfaSecret?: boolean;
   verified?: Omit<VerifiedMeta, 'verifiedAt'>;
 }
 
@@ -66,6 +69,7 @@ function toRecord(m: {
   monitorVcpu?: boolean;
   isBuilderId?: boolean;
   isOrg?: boolean;
+  hasMfaSecret?: boolean;
   vcpuValue?: number | null;
   vcpuCheckedAt?: number | null;
   createdAt: number;
@@ -84,6 +88,7 @@ function toRecord(m: {
     monitorVcpu: !!m.monitorVcpu,
     isBuilderId: !!m.isBuilderId,
     isOrg: !!m.isOrg,
+    hasMfaSecret: !!m.hasMfaSecret,
     vcpuValue: m.vcpuValue ?? null,
     vcpuCheckedAt: m.vcpuCheckedAt ?? null,
     createdAt: m.createdAt,
@@ -108,6 +113,7 @@ export async function addAccount(input: AccountInput): Promise<AccountRecord> {
     accessKey: input.accessKey,
     secretKey: input.secretKey,
     ...(input.sessionToken ? { sessionToken: input.sessionToken } : {}),
+    ...(input.mfaSecret ? { mfaSecret: input.mfaSecret } : {}),
     defaultRegion: input.defaultRegion,
     group: input.group ?? null,
     note: input.note ?? null,
@@ -131,6 +137,7 @@ export async function updateAccount(
   if (patch.accessKey !== undefined) body.accessKey = patch.accessKey;
   if (patch.secretKey !== undefined) body.secretKey = patch.secretKey;
   if (patch.sessionToken !== undefined) body.sessionToken = patch.sessionToken;
+  if (patch.mfaSecret !== undefined) body.mfaSecret = patch.mfaSecret;
   const meta = await accountsApi.update(body);
   _credCache.delete(id); // creds may have changed
   return toRecord(meta);

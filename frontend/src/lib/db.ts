@@ -47,6 +47,7 @@ export interface AccountRecord {
   monitorVcpu?: boolean;
   isBuilderId?: boolean;
   isOrg?: boolean;
+  hasMfaSecret?: boolean;
   vcpuValue?: number | null;
   vcpuCheckedAt?: number | null;
   createdAt: number;
